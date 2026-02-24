@@ -1,0 +1,1079 @@
+---
+title: "Projekt zaliczeniowy — Analiza historii zdarzeń"
+author: |
+  | Natalia Miklaszewska, Klaudia Kozakiewicz, Zuzanna Jaskuła
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    df_print: paged
+    number_sections: false
+    code_folding: show
+    highlight: tango
+fontsize: 13pt
+bibliography: references.bib
+csl: "polish-annals-of-medicine.csl"
+lang: pl
+link-citations: true
+---
+<style type="text/css">
+  body{
+  font-size: 13pt; 
+}
+</style>
+
+```{r include=FALSE}
+knitr::opts_chunk$set(echo = TRUE) # pokazywanie kodu
+knitr::opts_chunk$set(warning = FALSE, message = FALSE)
+```
+
+\newpage
+
+# Wstęp
+
+Rak piersi należy do najczęściej diagnozowanych nowotworów złośliwych u kobiet[@gov] -- w 2022 roku w Polsce stanowił 23,6% wszystkich zachorowań i pozostaje drugą najczęstszą przyczyną zgonów onkologicznych kobiet (14,9% zgonów)[@raport22], mimo istotnego postępu w diagnostyce i leczeniu. Kluczowym elementem oceny rokowania u pacjentek jest stopień zaawansowania choroby, w tym obecność przerzutów do regionalnych węzłów chłonnych. Przerzuty do węzłów chłonnych (tzw. choroba węzłowo dodatnia, ang. *node-positive*) oznaczają, że komórki nowotworowe rozprzestrzeniły się z guza pierwotnego do układu chłonnego, co świadczy o większej agresywności nowotworu i wiąże się z istotnie gorszym rokowaniem w porównaniu z przypadkami bez zajęcia węzłów.
+
+W badaniach prognostycznych w onkologii powszechnie stosuje się metody analizy czasu do zdarzenia, które umożliwiają jednoczesne uwzględnienie informacji o czasie obserwacji i wystąpieniu zdarzenia końcowego. Jednym z podstawowych narzędzi tego typu jest model Coxa, pozwalający na ocenę wpływu wielu czynników klinicznych i biologicznych na ryzyko nawrotu choroby lub zgonu w czasie. W niniejszej pracy wykorzystano dane pacjentek z węzłowo dodatnim rakiem piersi, pochodzące z randomizowanego badania klinicznego German Breast Cancer Study Group (GBSG), które były wcześniej analizowane przez Roystona i Altmana w kontekście budowy i zewnętrznej walidacji modeli prognostycznych[@rd].
+
+# Analiza wstępna
+```{r}
+# import bibliotek
+
+library(dplyr) # funkcja %>%
+library(vtable) # funkcja st(), zamiast summary()
+library(ggplot2) # tworzenie wykresów
+library(gridExtra) # funkcja grid.arrange()
+library(survival) # dane gbsg
+library(survMisc) # funkcja ten()
+library(survminer) # funkcja pairwise_survdiff()
+library(gtools) # funkcja quantcut()
+library(car) # funkcja vif
+library(tibble) # funkcja rownames_to_column()
+library(purrr) # funkcja map_dfr()
+
+paleta <- c("#A0DCFA", "#508FE5", "#0041D0", "#052D73", "#D08B00", "#D02300", "#4CAF50")
+```
+
+W projekcie wykorzystano dane pochodzące ze zbioru `gbsg`, dostępnego w pakiecie `survival` w środowisku `R`. Zawiera on dane kliniczne i demograficzne pacjentek z węzłowo dodatnim rakiem piersi.
+
+```{r}
+tabela <- data.frame(
+  Zmienna = c("pid", "age", "meno", "size", "grade", "nodes", "pgr", "er",
+              "hormon", "rfstime", "status"),
+  Opis = c(
+    "unikalny identyfikator pacjentki",
+    "wiek pacjentki w chwili leczenia pierwotnego, wyrażony w latach",
+    "status menopauzy (0 = przed menopauzą, 1 = po menopauzie)",
+    "wielkość guza nowotworowego w milimetrach",
+    "stopień złośliwości histologicznej guza",
+    "liczba zajętych (dodatnich) węzłów chłonnych",
+    "stężenie receptorów progesteronowych w guzie (fmol/l)",
+    "stężenie receptorów estrogenowych w guzie (fmol/l)",
+    "zastosowanie leczenia hormonalnego (0 = nie, 1 = tak)",
+    "liczba dni do nawrotu, zgonu lub końca obserwacji",
+    "status zdarzenia (0 = brak nawrotu i pacjentka żyje, 1 = nawrót choroby lub zgon)"))
+
+kbl(tabela,
+  booktabs = TRUE,
+  caption = "Opis zmiennych zawartych w zbiorze danych") %>%
+  kable_styling(latex_options = "hold_position")
+```
+
+Zbiór danych obejmuje informacje pełne (bez braków) demograficzne i kliniczne dotyczące 686 pacjentek. Zmienną demograficzną uwzględnioną w zbiorze jest wiek pacjentki w chwili leczenia pierwotnego (`age`), który mieści się w przedziale od 21 do 80 lat, przy średniej i medianie wynoszącej 53 lata. Status menopauzy (`meno`) stanowi zmienną jakościową, gdzie 290 pacjentek (42.3%) było przed menopauzą, a 396 po menopauzie.
+
+Część kliniczna zbioru obejmuje charakterystyki guza nowotworowego oraz informacje o leczeniu. Wielkość guza (`size`) wyrażona w milimetrach waha się od 3 do 120 mm, przy średniej 29.3 mm i medianie 25 mm. Stopień złośliwości histologicznej guza (`grade`) ma charakter porządkowy, przy czym dominującą kategorią jest stopień 2 (444 przypadki), następnie stopień 3 (161 przypadków) oraz stopień 1 (81 przypadków). Liczba zajętych węzłów chłonnych (`nodes`) wynosi od 1 do 51, ze średnią 5 i medianą 3.
+
+```{r}
+data(gbsg)
+# zamiana niektórych zmiennych na zm. jakościowe
+gbsg[c("meno", "grade", "hormon", "status")] <- 
+  lapply(gbsg[c("meno", "grade", "hormon", "status")], factor)
+
+# wyświetlenie statystyk zbiorczych
+st(gbsg %>% select(-pid),
+   out = "kable",
+   digits = 3,
+   add.median = TRUE,
+   summ.names = c("N", "Średnia", "Odch. Std.", "Min", 
+                  "Q1", "Mediana", "Q3", "Max"),
+   title = "Statystyki zbiorcze") %>%
+  kable_styling(latex_options = "hold_position")
+```
+
+Zbiór zawiera również zmienne biologiczne opisujące ekspresję receptorów hormonalnych. Stężenie receptorów progesteronowych (`pgr`) przyjmuje wartości od 0 do 2380 fmol/l, przy silnie prawostronnie skośnym rozkładzie (mediana 32.5, średnia 110). Analogiczny charakter ma rozkład receptorów estrogenowych (`er`), których wartości mieszczą się w przedziale od 0 do 1144 fmol/l, ze średnią 96,3 i medianą 36. Zmienna `hormon` informuje o zastosowaniu leczenia hormonalnego. Taką terapię otrzymało 246 pacjentek (35.9%), natomiast 440 nie było leczonych hormonalnie. Zmienna `rfstime` opisuje czas wolny od nawrotu choroby, liczony w dniach do nawrotu, zgonu lub końca obserwacji, i zawiera się w przedziale od 8 do 2659 dni (średnia 1124.5, mediana 1084). Zmienna `status` wskazuje wystąpienie zdarzenia końcowego, którym był nawrót choroby lub zgon. Zdarzenie to wystąpiło u 299 pacjentek (43.6%), natomiast 387 obserwacji zostało ocenzurowanych.
+
+W celu lepszego zrozumienia struktury danych oraz identyfikacji potencjalnych różnic pomiędzy grupami pacjentek pod względem wartości zmiennej `status`, przeprowadzono wizualizację rozkładów zmiennych ilościowych. Dla każdej z tych zmiennych utworzono histogramy, które umożliwiają ocenę kształtu rozkładu oraz porównanie wartości pomiędzy dwiema grupami zdefiniowanymi przez zmienną `status`.
+
+```{r fig.align='center', fig.cap='**Wykres 1:** Rozkłady zmiennych ilościowych', fig.height=10, fig.width=8}
+
+ilosciowe <- c("age", "size", "nodes", "pgr", "er", "rfstime")
+wykresy <- list()
+
+for (i in seq_along(ilosciowe)) {
+  zmienna <- ilosciowe[i]
+  wykresy[[i]] <- ggplot(gbsg, aes_string(x = zmienna)) +
+    geom_histogram(bins = 15,
+                   fill = paleta[3],
+                   color = paleta[4], alpha = 0.9) +
+    labs(title = zmienna, y = "Częstość") +
+    theme_minimal() +
+    theme(
+      plot.title = element_text(hjust = 0.5),
+      axis.title.x = element_blank())}
+
+grid.arrange(grobs = wykresy, ncol = 2)
+```
+
+Rozkład częstości zmiennej `age` sugeruje możliwą bimodalność, widoczną w postaci dwóch lokalnych maksimów. Zmienna `rfstime` charakteryzuje się relatywnie równomiernym rozkładem i spójnym zakresem wartości, bez obserwacji skrajnych o nadmiernie dużych wartościach. Również w tym przypadku obserwowane są dwa pagórki, co może wskazywać na rozkład bimodalny. Histogramy pozostałych zmiennych ujawniają obecność wartości odstających, które mogą niekorzystnie wpływać na estymację modelu.
+
+```{r fig.align='center', fig.cap='**Wykres 2:** Rozkłady zmiennych ilościowych z uwzględnieniem informacji o statusie pacjentki', fig.height=10, fig.width=8}
+
+wykresy2 <- list()
+
+for (i in seq_along(ilosciowe)){
+  zmienna <- ilosciowe[i]
+  wykresy2[[i]] <- ggplot(gbsg, aes(x = .data[[zmienna]],
+                                    fill = factor(status),
+                                    color = factor(status))) + 
+    geom_histogram(bins = 15, position = "identity", alpha = 0.7) +
+    scale_fill_manual(values = c(paleta[7], paleta[6])) +
+    scale_color_manual(values = c(paleta[7], paleta[6])) +
+    labs(title = zmienna, y = "Częstość") +
+  guides(
+    fill = guide_legend(title = "Status"),
+    color = guide_legend(title = "Status")) +
+    theme_minimal() +
+    theme(
+      plot.title = element_text(hjust = 0.5),
+      axis.title.x = element_blank(),
+      legend.position = "right")}
+
+grid.arrange(grobs = wykresy2, ncol = 2)
+```
+
+Analiza histogramu wieku kobiet u których wystąpił zgon lub nawrót choroby wskazuje na rozkład prawoskośny, z większą koncentracją obserwacji w wyższych przedziałach wieku. Natomiast w grupie kobiet bez zdarzenia (zdrowych lub bez nawrotu) rozkład wieku jest bardziej wyrównany, co może sugerować wzrost ryzyka zgonu lub nawrotu choroby wraz z wiekiem. Z kolei analiza histogramu zmiennej `rfstime` pokazuje, że u kobiet, u których doszło do zgonu lub nawrotu choroby, czas do wystąpienia zdarzenia jest istotnie krótszy. Uwzględnienie zmiennej `status` pozwoliło wyjaśnić obserwowaną obecność pagórków na histogramach. W przypadku pozostałych zmiennych, ze względu na ich wyraźną skośność, różnice pomiędzy grupami są trudne do jednoznacznego zaobserwowania na podstawie samych wykresów rozkładu.
+
+# Estymatory KM i NA
+Badanie, na podstawie którego uzyskano analizowane dane, ma charakter badania niekompletnego, co oznacza, że czasy trwania dla części jednostek nie są w pełni obserwowalne. Wynika to z faktu, że u części pacjentek do końca obserwacji nie wystąpiło zdarzenie końcowe (zgon lub nawrót choroby). W związku z tym wprowadzono zmienną `cens`, pełniącą funkcję wskaźnika cenzurowania, gdzie wartość 1 oznacza wystąpienie zdarzenia (obserwacja kompletna), natomiast 0 -- obserwację ocenzurowaną.
+
+```{r}
+# cenzurowanie zmiennych
+gbsg$cens=(gbsg$status==1)*1
+```
+
+W dalszym kroku wyodrębniono losową, niewielką podpróbę i porównano na niej estymatory Kaplana-Meiera (KM) oraz Nelsona-Aalena (NA). Estymator Kaplana–Meiera może cechować się gorszymi własnościami w bardzo małych próbach, natomiast wraz ze wzrostem liczebności próby różnice pomiędzy estymatorami KM i NA zanikają. Praktycznym kryterium oceny "wystarczająco dużej" próby jest porównanie obu estymatorów i sprawdzenie, czy uzyskiwane wartości są zgodne co najmniej do kilku miejsc po przecinku.
+
+```{r fig.align='center', fig.cap='**Wykres 3:** Porównanie estymatorów Kaplana-Meiera (KM) oraz Nelsona-Aalena (NA)'}
+set.seed(277)
+s1 = gbsg[sample(nrow(gbsg), size=25, replace=FALSE),]
+
+# estymator Kaplana-Maiera
+km = survfit(Surv(rfstime, cens) ~ 1, conf.type="plain", data=s1) 
+plot(km, col = paleta[2], xlab="Czas", ylab="Prawdopodobieństwo")
+
+# estymator Nelsona-Aalena
+na = survfit(Surv(rfstime,cens) ~ 1, conf.type ="plain", type="fleming-harrington", data=s1)
+lines(na, col= paleta[4])
+grid(nx = NULL, ny = NULL, col = "lightgray", lty = "dotted", lwd = 0.8)
+legend("bottomleft",c("KM","NA"), lty=1, col=c(paleta[2], paleta[4]), bty="n", cex=0.8)
+```
+
+Porównanie estymatorów dla wylosowanej podpróby wskazuje, że przebiegi obu funkcji przeżycia są bardzo zbliżone w całym zakresie obserwacji. Różnice pomiędzy estymatorami są niewielkie i nie mają istotnego znaczenia interpretacyjnego. Oznacza to, że nawet dla małej próby estymator Kaplana-Meiera dostarcza wyników porównywalnych z estymatorem Nelsona-Aalena. Uznano, że liczebność próby jest wystarczająca do stosowania estymatora Kaplana-Meiera jako podstawowego narzędzia analizy przeżycia, bez istotnej utraty dokładności estymacji. W pracy zdecydowano się jednak na użycie estymatorów Nelsona-Aalena.
+
+# Szczegółowa analiza zmiennych
+Szczegółową analizę zmiennych rozpoczęto od zmiennych jakościowych: `meno`, `grade` i `hormon`. Natępnie oceniono istotność zmiennych ilościowych w kontekście wpływu na zajście zdarzenia.
+
+## `meno`
+Zmienna `meno` określa, czy pacjentka przeszła już menopauzę.
+
+```{r fig.align='center', fig.cap='**Wykres 4:** Porównanie krzywych przeżycia dla zmiennej `meno`'}
+
+# definicja funkcji
+wykres <- function(zmienna, kolory, etykiety){
+
+  form <- as.formula(paste("Surv(rfstime, cens) ~", zmienna))
+
+  plot(survfit(form, data=gbsg, conf.type ="none", type="fleming-harrington"),
+       col = kolory, xlab = "Czas", ylab = "Prawdopodobieństwo", lwd = 2)
+
+  grid(nx = NULL, ny = NULL, col = "lightgray", lty = 1, lwd = 0.8)
+
+  legend("topright", etykiety, lty = 1, col = kolory, bty = "n", lwd = 3)
+}
+
+wykres('meno', c(paleta[7], paleta[6]), c("przed","po"))
+```
+
+Na podstawie wykresu krzywych przeżycia dla grup `meno = 0` i `meno = 1` można zakładać, że istnieje między nimi różnica. W celu weryfikacji tego przypuszczenia przeprowadzono test jednorodności rozkładów czasu trwania dla dwóch prób z następującymi hipotezami statystycznymi:
+$$ H_{0}: \forall_{t \leq t_{\omega}} \quad h_0(t) = h_1(t)$$
+$$ H_{1}: \exists_{t \leq t_{\omega}} \quad h_0(t) \neq h_1(t)$$
+
+Wykonano dziesięć testów, stosując różne wagi, m.in. log-rank oraz Peto-Peto. We wszystkich przypadkach wartości $p-value$ były znacznie większe od przyjętego poziomu istotności $\alpha = 0.05$, co oznacza brak podstaw do odrzucenia hipotezy zerowej. $P-value$ w teście używającym wagi $FH_{p=0.5, q=2}$ znajduje się na granicy istotności, co sugeruje, że krzywe mogą różnić się w końcowej części okresu obserwacji. Test z takimi wagami przywiązuje większą wagę do ostatnich zdarzeń, znajdujących się na końcu analizowanego przedziału czasowego. Niemniej, wszystkie testy wskazują na brak podstaw do odrzucenia hipotezy zerowej.
+
+Ponieważ krzywe przeżycia krzyżują się, testy jednorodności oparte na ważonych funkcjach hazardu (log-rank, Peto-Peto) mogą mieć ograniczoną moc w wykrywaniu różnic. W takim przypadku mocniejszym narzędziem jest test typu Renyi. Test ten koncentruje się na największych odchyleniach między krzywymi i pozwala wykrywać różnice nawet przy przecięciu krzywych. Jednak i te testy nie wykazały istnienia istotnej statystycznie różnicy między krzywymi.
+
+```{r}
+t1 <- survfit(Surv(rfstime, cens) ~ meno, data = gbsg)
+t2 <- ten(t1)
+
+invisible(capture.output(suppressMessages(suppressWarnings(
+  comp(t2, p = c(0, 1, 1, 0.5, 0.5), q = c(1, 0, 1, 0.5, 2))))))
+
+b <- attr(t2, "lrt")
+c <- attr(t2, "sup")
+
+wagi <- c("$1 \\ (log-rank)$", "$n$", "$\\sqrt{N}$", "$S_{1} \\ (Peto-Peto)$",
+          "$S_{2} \\ (Peto-Peto)$", "$FH_{p=0,\\,q=1}$", "$FH_{p=1,\\,q=0}$",
+          "$FH_{p=1,\\,q=1}$", "$FH_{p=0.5,\\,q=0.5}$", "$FH_{p=0.5,\\,q=2}$")
+
+tabela <- data.frame(Wagi = wagi, `p-value` = round(b$pNorm, 2), `test Renyi` = round(c$pSupBr, 2))
+
+kbl(tabela, booktabs = TRUE,
+    caption = "Wyniki testów jednorodności rozkładów czasów trwania dla różnych wag dla zmiennej `meno`") %>%
+  kable_styling(latex_options = "hold_position")
+```
+
+<div style="
+  border: 2px solid #8B0000;
+  background-color: #FDECEC;
+  color: #8B0000;
+  padding: 12px;
+  margin: 15px 0;
+">
+<strong>Wniosek:</strong> zmienna <code>meno</code> nie różnicuje statusu pacjentek
+(nie wykazuje istotnego statystycznie wpływu na zmienną <code>status</code>),
+w związku z czym <strong>nie stanowi istotnego predyktora</strong>.
+</div>
+
+## `grade`
+Zmienna `grade` określa stopień złośliwości histologicznej guza i jest zmienną porządkową, przy czym niższe wartości oznaczają korzystniejszą sytuację. Na podstawie wykresu krzywych przeżycia można przypuszczać, że wraz ze wzrostem stopnia złośliwości rośnie ryzyko zgonu. Warto jednak zauważyć, że krzywe przeżycia dla stopni 2 i 3 są do siebie zbliżone.
+
+```{r fig.align='center', fig.cap='**Wykres 5:** Porównanie krzywych przeżycia dla zmiennej `grade`'}
+
+wykres('grade', c(paleta[7], paleta[5], paleta[6]), c("1","2","3"))
+```
+
+Ponieważ zmienna posiada trzy wartości, hipotezy testowe dla funkcji hazardu mają postać:
+$$H_{0}: \forall_{t \le t_\omega} \quad h_1(t) = h_2(t) = h_3(t)$$
+$$ H1: \exists_{i \ne j \text{ oraz } t \le t_\omega} \quad h_i(t) \ne h_j(t)$$
+
+Ponieważ krzywe przeżycia nie krzyżują się, przeprowadzono testy jednorodności rozkładów czasu trwania dla różnych wag. Wyniki wskazują, że dla wszystkich wag z wyjątkiem ostatniej, na poziomie istotności $\alpha = 0.05$, stwierdzono istotne różnice między grupami, co pozwala odrzucić hipotezę zerową.
+
+```{r}
+t1 <- survfit(Surv(rfstime, cens) ~ grade, data = gbsg)
+t2 <- ten(t1)
+
+invisible(capture.output(suppressMessages(suppressWarnings(
+  comp(t2, p = c(0, 1, 1, 0.5, 0.5), q = c(1, 0, 1, 0.5, 2))))))
+
+b <- attr(t2, "lrt")
+
+pval <- b$pChisq
+pvalue <- ifelse(pval < 0.001, "<0.001", sprintf("%.3f", round(pval, 3)))
+
+tabela <- data.frame(Wagi = wagi, `p-value` = pvalue)
+
+kbl(tabela, booktabs = TRUE,
+    caption = "Wyniki testów jednorodności rozkładów czasów trwania dla różnych wag dla zmiennej `grade`") %>%
+  kable_styling(latex_options = "hold_position")
+```
+
+Następnie przeanalizowano, między którymi kategoriami występują statystycznie istotne różnice, stosując porównania parami z korektą Holma. Wyniki wykazały, że wszystkie trzy krzywe przeżycia różnią się od siebie istotnie. Nie potwierdziło się przypuszczenie, że stopnie złośliwości 2 i 3 są do siebie podobne.
+
+```{r, paged.print=TRUE}
+# definiowanie funkcji
+pairwise_tabela <- function(zmienna) {
+
+  formula <- as.formula(paste0("Surv(rfstime, cens) ~ ", zmienna))
+  res <- pairwise_survdiff(formula, data = gbsg, p.adjust.method = "holm")
+  
+  pval <- res$p.value
+  pvalue <- ifelse(pval < 0.001, "<0.001", sprintf("%.3f", round(pval, 3)))
+  
+  tabela <- as.data.frame(pvalue)
+  tabela <- cbind(Level = rownames(tabela), tabela)
+  rownames(tabela) <- NULL
+
+  kbl(tabela,
+      booktabs = TRUE,
+      caption = paste("Porównania parami p-value dla zmiennej", zmienna)) %>%
+    kable_styling(latex_options = "hold_position", full_width = FALSE) %>%
+    column_spec(1, width = "2.5cm") %>%
+    column_spec(2, width = "2.5cm") %>%
+    column_spec(3, width = "2.5cm")}
+
+# wywołanie funkcji
+pairwise_tabela("grade")
+```
+
+<div style="
+  border: 2px solid #1E7F43;
+  background-color: #EAF7EF;
+  color: #1E7F43;
+  padding: 12px;
+  margin: 15px 0;
+">
+<strong>Wniosek:</strong> zmienna <code>grade</code> różnicuje status pacjentek
+(wykazuje istotny statystycznie wpływ na zmienną <code>status</code>),
+w związku z czym <strong>stanowi istotny predyktor</strong>.
+</div>
+
+## `hormon`
+Zmienna `hormon` określa, czy u pacjentki zastosowano leczenie hormonalne (0 = nie, 1 = tak).
+
+```{r fig.align='center', fig.cap='**Wykres 6:** Porównanie krzywych przeżycia dla zmiennej `hormon`'}
+wykres('hormon', c(paleta[6], paleta[7]), c("nie","tak"))
+```
+
+Na podstawie wykresu krzywych przeżycia dla grup można zakładać, że istnieje między nimi różnica -- kobiety, które otrzymały terapię hormonalną żyją dłużej.
+
+W celu potwierdzenia tej teorii przeprowadzono test jednorodności rozkładów czasu trwania dla dwóch prób wykorzystując wachlarz wag. We wszystkich przypadkach wartość $p-value$ była niższa niż poziom istotności $\alpha = 0.05$, w związku z tym odrzucono hipotezę zerową na rzecz hipotezy alternatywnej. Stwierdzono, że istnieje $t\leq t_{\omega}$ w którym krzywe przeżycia dla grup różnią się od siebie istotnie.
+
+```{r}
+t1 <- survfit(Surv(rfstime, cens) ~ hormon, data = gbsg)
+t2 <- ten(t1)
+
+invisible(capture.output(suppressMessages(suppressWarnings(
+  comp(t2, p = c(0, 1, 1, 0.5, 0.5), q = c(1, 0, 1, 0.5, 2))))))
+
+b <- attr(t2, "lrt")
+
+pval <- b$pChisq
+pvalue <- ifelse(pval < 0.001, "<0.001", sprintf("%.3f", round(pval, 3)))
+
+tabela <- data.frame(Wagi = wagi, `p-value` = pvalue)
+
+kbl(tabela, booktabs = TRUE,
+    caption = "Wyniki testów jednorodności rozkładów czasów trwania dla różnych wag dla zmiennej `hormon`") %>%
+  kable_styling(latex_options = "hold_position")
+```
+
+<div style="
+  border: 2px solid #1E7F43;
+  background-color: #EAF7EF;
+  color: #1E7F43;
+  padding: 12px;
+  margin: 15px 0;
+">
+<strong>Wniosek:</strong> zmienna <code>hormon</code> różnicuje status pacjentek
+(wykazuje istotny statystycznie wpływ na zmienną <code>status</code>),
+w związku z czym <strong>stanowi istotny predyktor</strong>.
+</div>
+
+## `age`
+Zmienna `age` opisuje wiek pacjentki (w latach) w momencie rozpoczęcia leczenia pierwotnego. Zmienna ma charakter ilościowy. Na potrzeby analizy przeżycia zdecydowano się na jej dyskretyzację do postaci przedziałowej. Ponieważ rozkład zmiennej nie wskazywał na istnienie naturalnych punktów podziału, zastosowano podział na cztery grupy wiekowe wyznaczone na podstawie kwartyli.
+
+```{r fig.align='center', fig.cap='**Wykres 7:** Porównanie krzywych przeżycia dla zmiennej `age`'}
+# zamiana zmiennej na zm. przedziałową
+gbsg$age_cat=quantcut(gbsg$age, q=4)
+
+# table(gbsg$age_cat)
+
+wykres('age_cat', c(paleta[1], paleta[2], paleta[3], paleta[4]),
+                c("[21,46]", "(46,53]", "(53,61]", "(61,80]"))
+```
+
+Kolejność krzywych przeżycia na wykresie nie odpowiada rosnącemu porządkowi przedziałów wieku. Z tego powodu postanowiono sprawdzić istnienie ewentualnego trendu monotonicznego zależności czasu przeżycia od wieku pacjentek stosując dodatkowo test dla trendu o następujących hipotezach:
+$$H_{0}: \forall_{t \le t_\omega} \quad h_1(t) = h_2(t) = ... = h_I(t)$$
+
+$$ H1: \exists_{i \ne j \text{ oraz } t \le t_\omega} \quad \quad h_1(t) \le h_2(t) \le ... \le h_I(t)$$
+
+```{r}
+t1 <- survfit(Surv(rfstime, cens) ~ age_cat, data = gbsg)
+t2 <- ten(t1)
+
+invisible(capture.output(suppressMessages(suppressWarnings(
+  comp(t2, p = c(0, 1, 1, 0.5, 0.5), q = c(1, 0, 1, 0.5, 2))))))
+
+b <- attr(t2, "lrt")
+c <- attr(t2, "tft")
+
+pval_b <- b$pChisq
+pvalue_b <- ifelse(pval_b < 0.001, "<0.001", sprintf("%.3f", round(pval_b, 3)))
+
+pval_c <- c$tft$pNorm
+pvalue_c <- ifelse(pval_b < 0.001, "<0.001", sprintf("%.3f", round(pval_c, 3)))
+
+tabela <- data.frame(Wagi = wagi, `p-value` = pvalue_b, `test trendu` = pvalue_c)
+
+kbl(tabela, booktabs = TRUE,
+    caption = "Wyniki testów jednorodności rozkładów czasów trwania dla różnych wag dla zmiennej `age`") %>%
+  kable_styling(latex_options = "hold_position")
+```
+
+Na podstawie wartości $p-value$ uzyskanych w testach jednorodności rozkładów czasów przeżycia dla różnych wag nie stwierdzono istotnych statystycznie różnic pomiędzy krzywymi przeżycia w wyróżnionych grupach wiekowych. Również wyniki testu dla trendu nie potwierdzają istnienia monotonicznej zależności czasu przeżycia od wieku pacjentek, co oznacza brak podstaw do odrzucenia hipotezy zerowej.
+
+W celu weryfikacji powyższych wniosków przeprowadzono dodatkowo porównania parami krzywych przeżycia z zastosowaniem korekty Holma na wielokrotność testowania. Uzyskane wyniki potwierdziły, że żadna z czterech krzywych przeżycia nie różni się istotnie statystycznie od pozostałych.
+
+```{r}
+pairwise_tabela('age_cat')
+```
+
+<div style="
+  border: 2px solid #8B0000;
+  background-color: #FDECEC;
+  color: #8B0000;
+  padding: 12px;
+  margin: 15px 0;
+">
+<strong>Wniosek:</strong> zmienna <code>age</code> nie różnicuje statusu pacjentek
+(nie wykazuje istotnego statystycznie wpływu na zmienną <code>status</code>),
+w związku z czym <strong>nie stanowi istotnego predyktora</strong>.
+</div>
+
+## `size`
+Zmienna `size` opisuje wielkość guza nowotworowego w milimetrach. Charakteryzuje się dużym odchyleniem standardowym (ok. 14) oraz obecnością wartości odstających, które istotnie wpływają na kształt jej rozkładu. Analogicznie jak w przypadku zmiennej `age`, zdecydowano się na przekształcenie jej do postaci zmiennej przedziałowej, wyznaczonej na podstawie kwartyli.
+
+```{r fig.align='center', fig.cap='**Wykres 8:** Porównanie krzywych przeżycia dla zmiennej `size`'}
+# zamiana zmiennej na zm. przedziałową
+gbsg$size_cat=quantcut(gbsg$size, q= 4)
+
+# table(gbsg$size_cat)
+
+wykres('size_cat', c(paleta[1], paleta[2], paleta[3], paleta[4]),
+                c("[3,20]", "(20,25]", "(25,35]", "(35,120]"))
+```
+
+Kolejność krzywych przeżycia na wykresie odpowiada rosnącemu porządkowi przedziałów wielkości guza. Dwie środkowe krzywe przeżycia krzyżują się, co sugeruje brak jednoznacznej hierarchii ryzyka pomiędzy odpowiadającymi im grupami.
+
+```{r}
+t1 <- survfit(Surv(rfstime, cens) ~ size_cat, data = gbsg)
+t2 <- ten(t1)
+
+invisible(capture.output(suppressMessages(suppressWarnings(
+  comp(t2, p = c(0, 1, 1, 0.5, 0.5), q = c(1, 0, 1, 0.5, 2))))))
+
+b <- attr(t2, "lrt") # lrt,sup,tft - podstawowe testy, dla krzyzujacych sie, dla wielu prób
+c <- attr(t2, "tft")
+
+pval_b <- b$pChisq
+pvalue_b <- ifelse(pval_b < 0.001, "<0.001", sprintf("%.3f", round(pval_b, 3)))
+
+pval_c <- c$tft$pNorm
+pvalue_c <- ifelse(pval_b < 0.001, "<0.001", sprintf("%.3f", round(pval_c, 3)))
+
+tabela <- data.frame(Wagi = wagi, `p-value` = pvalue_b, 'test trendu' = pvalue_c)
+
+kbl(tabela, booktabs = TRUE,
+    caption = "Wyniki testów jednorodności rozkładów czasów trwania dla różnych wag dla zmiennej `size`") %>%
+  kable_styling(latex_options = "hold_position")
+```
+
+Na podstawie wartości $p-value$ uzyskanych w testach jednorodności rozkładów czasów przeżycia dla różnych wag stwierdzono, że większość testów jest statystycznie istotna. Brak istotności występuje jedynie dla wybranych wag lub pojedynczych porównań. Przy poziomie istotności 0.05 krzywe przeżycia dla zmiennej przedziałowej `size` istotnie różnią się między sobą, z wyjątkiem ostatniego testu, który w największym stopniu uwzględnia końcowe zdarzenia (zgony). Oznacza to, że test ten nie wykrył istotnych różnic pomiędzy krzywymi. Wnioskuje się, że rozmiar guza nowotworowego ma wpływ na czas przeżycia pacjentek, jednak porządek ryzyka pomiędzy przedziałami nie jest monotoniczny. Wyniki testu trendu nie potwierdzają istnienia monotonicznej zależności czasu przeżycia od wielkości guza, co oznacza brak podstaw do odrzucenia hipotezy zerowej.
+
+W celu weryfikacji powyższych wniosków przeprowadzono porównania parami krzywych przeżycia z zastosowaniem korekty Holma na wielokrotność testowania. Uzyskane wyniki wskazują, że krzywa przeżycia dla przedziału [3, 20] istotnie różni się od krzywej dla przedziału (35, 120], natomiast różnica względem przedziału (25, 35] znajduje się na granicy istotności statystycznej.
+
+```{r}
+pairwise_tabela('size_cat')
+```
+W związku z tym zdecydowano się sprawdzić, czy zmniejszenie liczby przedziałów z czterech do trzech zmieni wnioski.
+ 
+```{r fig.align='center', fig.cap='**Wykres 9:** Porównanie krzywych przeżycia dla zmiennej `size`'}
+# zamiana zmiennej na zm. przedziałową
+gbsg$size_cat=quantcut(gbsg$size, q= 3)
+
+# table(gbsg$size_cat)
+
+wykres('size_cat', c(paleta[1], paleta[3], paleta[4]),
+                c("[3,22]", "(22, 30]", "(30,120]"))
+```
+
+Przekształcenie zmiennej `size` do postaci zmiennej przedziałowej z trzema przedziałami spowodowało, że krzywe przeżycia nie krzyżują się i są uporządkowane w logicznej kolejności. Układ ten sugeruje, że im mniejszy rozmiar guza, tym dłuższy czas przeżycia, czyli późniejsze wystąpienie zgonu. Wnioski te są potwierdzone wynikami testów jednorodności oraz testów trendu, które w większości przypadków wskazują, że krzywe przeżycia różnią się od siebie statystycznie, i przynajmniej w jednym momencie między nimi występują ostre nierówności.
+
+```{r}
+t1 <- survfit(Surv(rfstime, cens) ~ size_cat, data = gbsg)
+t2 <- ten(t1)
+
+invisible(capture.output(suppressMessages(suppressWarnings(
+  comp(t2, p = c(0, 1, 1, 0.5, 0.5), q = c(1, 0, 1, 0.5, 2))))))
+
+b <- attr(t2, "lrt")
+c <- attr(t2, "tft")
+
+pval_b <- b$pChisq
+pvalue_b <- ifelse(pval_b < 0.001, "<0.001", sprintf("%.3f", round(pval_b, 3)))
+
+pval_c <- c$tft$pNorm
+pvalue_c <- ifelse(pval_b < 0.001, "<0.001", sprintf("%.3f", round(pval_c, 3)))
+
+tabela <- data.frame(Wagi = wagi, `p-value` = pvalue_b, `test trendu` = pvalue_c)
+
+kbl(tabela, booktabs = TRUE,
+    caption = "Wyniki testów jednorodności rozkładów czasów trwania dla różnych wag dla zmiennej `size`") %>%
+  kable_styling(latex_options = "hold_position")
+```
+
+Porównania parami z korektą Holma wykazały, że krzywe przeżycia dla przedziałów [3, 22] oraz (30, 120] różnią się istotnie statystycznie. Krzywa odpowiadająca środkowemu przedziałowi (22, 30] nie różni się istotnie od żadnej z pozostałych.
+
+```{r}
+pairwise_tabela('size_cat')
+```
+
+<div style="
+  border: 2px solid #1E7F43;
+  background-color: #EAF7EF;
+  color: #1E7F43;
+  padding: 12px;
+  margin: 15px 0;
+">
+<strong>Wniosek:</strong> zmienna <code>size</code> różnicuje status pacjentek
+(wykazuje istotny statystycznie wpływ na zmienną <code>status</code>),
+w związku z czym <strong>stanowi istotny predyktor</strong>.
+</div>
+
+## `nodes`
+Zmienna `nodes` opisuje liczbę zajętych przez chorobę węzłów chłonnych. Jej wartości mieszczą się w przedziale od 1 do 51, przy średniej równej 5 oraz medianie równej 3. Ze względu na wyraźną asymetrię rozkładu oraz dużą rozpiętość wartości zdecydowano się na przekształcenie tej zmiennej do postaci zmiennej przedziałowej, wyznaczonej na podstawie kwartyli.
+
+```{r fig.align='center', fig.cap='**Wykres 10:** Porównanie krzywych przeżycia dla zmiennej `nodes`'}
+# zamiana zmiennej na zm. przedziałową
+gbsg$nodes_cat=quantcut(gbsg$nodes, q = 4)
+
+# table(gbsg$nodes_cat)
+
+wykres('nodes_cat', c(paleta[1], paleta[2], paleta[3], paleta[4]),
+                c("1", "(1,3]", "(3,7]", "(7,51]"))
+```
+
+Krzywe przeżycia odpowiadające przedziałom 1 oraz (1, 3] krzyżują się, co wskazuje na brak jednoznacznego uporządkowania ryzyka pomiędzy tymi dwiema grupami. Pozostałe krzywe są w większości ułożone w logicznej kolejności, zgodnej z rosnącą liczbą zajętych węzłów chłonnych, co sugeruje pogorszenie rokowania wraz ze wzrostem wartości zmiennej `nodes`.
+
+```{r}
+t1 <- survfit(Surv(rfstime, cens) ~ nodes_cat, data = gbsg)
+t2 <- ten(t1)
+
+invisible(capture.output(suppressMessages(suppressWarnings(
+  comp(t2, p = c(0, 1, 1, 0.5, 0.5), q = c(1, 0, 1, 0.5, 2))))))
+
+b <- attr(t2, "lrt")
+c <- attr(t2, "tft")
+
+pval_b <- b$pChisq
+pvalue_b <- ifelse(pval_b < 0.001, "<0.001", sprintf("%.3f", round(pval_b, 3)))
+
+pval_c <- c$tft$pNorm
+pvalue_c <- ifelse(pval_b < 0.001, "<0.001", sprintf("%.3f", round(pval_c, 3)))
+
+tabela <- data.frame(Wagi = wagi, `p-value` = pvalue_b, `test trendu` = pvalue_c)
+
+kbl(tabela, booktabs = TRUE,
+    caption = "Wyniki testów jednorodności rozkładów czasów trwania dla różnych wag dla zmiennej `nodes`") %>%
+  kable_styling(latex_options = "hold_position")
+
+pairwise_tabela('nodes_cat')
+```
+
+Wyniki testów jednorodności rozkładów czasów przeżycia dla różnych wag wskazują na istotne różnice pomiędzy krzywymi przeżycia, co oznacza, że co najmniej jedna para krzywych różni się statystycznie istotnie. Jednocześnie test dla trendu nie potwierdził istnienia monotonicznej zależności pomiędzy liczbą zajętych węzłów chłonnych a czasem przeżycia, co jest spójne z obserwowanym krzyżowaniem się krzywych dla dwóch najniższych przedziałów.
+
+Porównania parami krzywych przeżycia z zastosowaniem korekty Holma wykazały, że wszystkie pary przedziałów różnią się od siebie istotnie, z wyjątkiem pary 1 oraz (1, 3], pomiędzy którymi nie stwierdzono istotnych różnic statystycznych. Na tej podstawie podjęto decyzję o ponownym przekształceniu zmiennej do postaci zmiennej przedziałowej z trzema klasami.
+
+```{r fig.align='center', fig.cap='**Wykres 11:** Porównanie krzywych przeżycia dla zmiennej `nodes`'}
+# zamiana zmiennej na zm. przedziałową
+gbsg$nodes_cat=quantcut(gbsg$nodes, q =3)
+
+# table(gbsg$nodes_cat)
+
+wykres('nodes_cat', c(paleta[1], paleta[3], paleta[4]),
+                c("[1-2]", "(2,5]", "(5,51]"))
+```
+
+Po zmniejszeniu liczby przedziałów do trzech, krzywe przeżycia nie krzyżują się i są uporządkowane w jednoznacznej, logicznej kolejności. Układ krzywych wskazuje, że wzrost liczby zajętych węzłów chłonnych wiąże się ze skracaniem czasu przeżycia pacjentek, czyli wcześniejszym występowaniem zgonu.
+
+```{r}
+t1 <- survfit(Surv(rfstime, cens) ~ nodes_cat, data = gbsg)
+t2 <- ten(t1)
+
+invisible(capture.output(suppressMessages(suppressWarnings(
+  comp(t2, p = c(0, 1, 1, 0.5, 0.5), q = c(1, 0, 1, 0.5, 2))))))
+
+b <- attr(t2, "lrt")
+c <- attr(t2, "tft")
+
+pval_b <- b$pChisq
+pvalue_b <- ifelse(pval_b < 0.001, "<0.001", sprintf("%.3f", round(pval_b, 3)))
+
+pval_c <- c$tft$pNorm
+pvalue_c <- ifelse(pval_b < 0.001, "<0.001", sprintf("%.3f", round(pval_c, 3)))
+
+tabela <- data.frame(Wagi = wagi, `p-value` = pvalue_b, 'test trendu' = pvalue_c)
+
+kbl(tabela, booktabs = TRUE,
+    caption = "Wyniki testów jednorodności rozkładów czasów trwania dla różnych wag dla zmiennej `nodes`") %>%
+  kable_styling(latex_options = "hold_position")
+
+pairwise_tabela('nodes_cat')
+```
+
+Dla zmiennej `nodes` z trzema przedziałami testy jednorodności rozkładów czasów przeżycia dla różnych wag wskazują na istotne statystycznie różnice pomiędzy krzywymi przeżycia. Test dla trendu potwierdza istnienie monotonicznej zależności czasu przeżycia od liczby zajętych węzłów chłonnych. Porównania parami z korektą Holma wykazały, że krzywe przeżycia dla wszystkich przedziałów różnią się istotnie.
+
+<div style="
+  border: 2px solid #1E7F43;
+  background-color: #EAF7EF;
+  color: #1E7F43;
+  padding: 12px;
+  margin: 15px 0;
+">
+<strong>Wniosek:</strong> zmienna <code>nodes</code> różnicuje status pacjentek
+(wykazuje istotny statystycznie wpływ na zmienną <code>status</code>),
+w związku z czym <strong>stanowi istotny predyktor</strong>.
+</div>
+
+## `pgr`
+Zmienna `pgr` opisuje stężenie receptorów progesteronowych w guzie (fmol/l). Przyjmuje wartości od 0 do 2380 fmol/l i charakteryzuje się silnie prawostronnie skośnym rozkładem. Mediana wynosi 32,5 fmol/l, natomiast średnia 110 fmol/l, co wskazuje na istotny wpływ wartości skrajnych. Z tego względu zmienną przekształcono do postaci zmiennej przedziałowej, wyznaczonej na podstawie kwartyli.
+
+```{r fig.align='center', fig.cap='**Wykres 12:** Porównanie krzywych przeżycia dla zmiennej `pgr`'}
+# zamiana zmiennej na zm. przedziałową
+gbsg$pgr_cat=quantcut(gbsg$pgr, q = 4)
+
+# table(gbsg$pgr_cat)
+
+wykres('pgr_cat', c(paleta[1], paleta[2], paleta[3], paleta[4]),
+                c("[0,7]", "(7,32.5]", "(32.5,132]", "(132,2380]"))
+```
+
+Krzywe przeżycia nie krzyżują się i są uporządkowane w logicznej kolejności. Wraz ze wzrostem stężenia receptorów progesteronowych obserwuje się wydłużenie czasu przeżycia. Krzywe odpowiadające przedziałom [0, 7] oraz (7, 32,5] przebiegają bardzo blisko siebie, co sugeruje niewielkie różnice w przeżyciu pomiędzy tymi dwiema grupami i wskazuje na możliwość ich połączenia.
+
+```{r}
+t1 <- survfit(Surv(rfstime, cens) ~ pgr_cat, data = gbsg)
+t2 <- ten(t1)
+
+invisible(capture.output(suppressMessages(suppressWarnings(
+  comp(t2, p = c(0, 1, 1, 0.5, 0.5), q = c(1, 0, 1, 0.5, 2))))))
+
+b <- attr(t2, "lrt")
+c <- attr(t2, "tft")
+
+pval_b <- b$pChisq
+pvalue_b <- ifelse(pval_b < 0.001, "<0.001", sprintf("%.3f", round(pval_b, 3)))
+
+pval_c <- c$tft$pNorm
+pvalue_c <- ifelse(pval_b < 0.001, "<0.001", sprintf("%.3f", round(pval_c, 3)))
+
+tabela <- data.frame(Wagi = wagi, `p-value` = pvalue_b, 'test trendu' = pvalue_c)
+
+kbl(tabela, booktabs = TRUE,
+    caption = "Wyniki testów jednorodności rozkładów czasów trwania dla różnych wag dla zmiennej `pgr`") %>%
+  kable_styling(latex_options = "hold_position")
+
+pairwise_tabela('pgr_cat')
+```
+
+Testy jednorodności rozkładów czasów przeżycia wykazały istnienie statystycznie istotnych różnic pomiędzy krzywymi przeżycia, co oznacza, że co najmniej jedna para przedziałów różni się istotnie. Porównania parami z zastosowaniem korekty Holma potwierdziły, że jedynie krzywe dla przedziałów [0, 7] oraz (7, 32,5] nie różnią się od siebie istotnie statystycznie ($p-value = 0.07 > 0.05$). W związku z tym zdecydowano się na zmniejszenie liczby przedziałów i ponowne przekształcenie zmiennej pgr do postaci zmiennej przedziałowej z trzema klasami.
+
+```{r fig.align='center', fig.cap='**Wykres 13:** Porównanie krzywych przeżycia dla zmiennej `pgr`'}
+# zamiana zmiennej na zm. przedziałową
+gbsg$pgr_cat=quantcut(gbsg$pgr, q = 3)
+
+# table(gbsg$pgr_cat)
+
+wykres('pgr_cat', c(paleta[1], paleta[3], paleta[4]),
+                c("[0,13]", "(13,89]", "(89,2380]"))
+```
+
+Po redukcji liczby przedziałów do trzech krzywe przeżycia pozostają uporządkowane w jednoznacznej, logicznej kolejności. Im niższe stężenie receptorów progesteronowych, tym krótszy czas przeżycia -- odpowiadająca mu krzywa przeżycia jest bardziej stroma i szybciej opada.
+
+```{r}
+t1 <- survfit(Surv(rfstime, cens) ~ pgr_cat, data = gbsg)
+t2 <- ten(t1)
+
+invisible(capture.output(suppressMessages(suppressWarnings(
+  comp(t2, p = c(0, 1, 1, 0.5, 0.5), q = c(1, 0, 1, 0.5, 2))))))
+
+b <- attr(t2, "lrt")
+c <- attr(t2, "tft")
+
+pval_b <- b$pChisq
+pvalue_b <- ifelse(pval_b < 0.001, "<0.001", sprintf("%.3f", round(pval_b, 3)))
+
+pval_c <- c$tft$pNorm
+pvalue_c <- ifelse(pval_b < 0.001, "<0.001", sprintf("%.3f", round(pval_c, 3)))
+
+tabela <- data.frame(Wagi = wagi, `p-value` = pvalue_b, 'test trendu' = pvalue_c)
+
+kbl(tabela, booktabs = TRUE,
+    caption = "Wyniki testów jednorodności rozkładów czasów trwania dla różnych wag dla zmiennej `pgr`") %>%
+  kable_styling(latex_options = "hold_position")
+
+pairwise_tabela('pgr_cat')
+```
+
+Dla zmiennej `pgr` z trzema przedziałami testy jednorodności rozkładów czasów przeżycia dla różnych wag wskazują na istotne statystycznie różnice pomiędzy wszystkimi krzywymi przeżycia. Porównania parami z korektą Holma potwierdziły, że wszystkie trzy przedziały różnią się od siebie w sposób statystycznie istotny.
+
+<div style="
+  border: 2px solid #1E7F43;
+  background-color: #EAF7EF;
+  color: #1E7F43;
+  padding: 12px;
+  margin: 15px 0;
+">
+<strong>Wniosek:</strong> zmienna <code>pgr</code> różnicuje status pacjentek
+(wykazuje istotny statystycznie wpływ na zmienną <code>status</code>),
+w związku z czym <strong>stanowi istotny predyktor</strong>.
+</div>
+
+## `er`
+Zmienna er stężenie receptorów estrogenowych w guzie (fmol/l), których wartości mieszczą się w przedziale od 0 do 1144 fmol/l, ze średnią 96,3 i medianą 36. 
+
+```{r fig.align='center', fig.cap='**Wykres 14:** Porównanie krzywych przeżycia dla zmiennej `er`'}
+# zamiana zmiennej na zm. przedziałową
+gbsg$er_cat=quantcut(gbsg$er, q = 4)
+
+# table(gbsg$er_cat)
+
+wykres('er_cat', c(paleta[1], paleta[2], paleta[3], paleta[4]),
+                c("[0,8]", "(8,36]", "(36,114]", "(114,1140]"))
+```
+
+Dwie środkowe krzywe przeżycia krzyżują się, wszystkie są uporządkowane w logicznej kolejności - im nizszy er, tym szybszy zgon. Wraz ze wzrostem stężenia receptorów obserwuje się wydłużenie czasu przeżycia.
+
+```{r}
+t1 <- survfit(Surv(rfstime, cens) ~ er_cat, data = gbsg)
+t2 <- ten(t1)
+
+invisible(capture.output(suppressMessages(suppressWarnings(
+  comp(t2, p = c(0, 1, 1, 0.5, 0.5), q = c(1, 0, 1, 0.5, 2))))))
+
+b <- attr(t2, "lrt")
+c <- attr(t2, "tft")
+
+pval_b <- b$pChisq
+pvalue_b <- ifelse(pval_b < 0.001, "<0.001", sprintf("%.3f", round(pval_b, 3)))
+
+pval_c <- c$tft$pNorm
+pvalue_c <- ifelse(pval_b < 0.001, "<0.001", sprintf("%.3f", round(pval_c, 3)))
+
+tabela <- data.frame(Wagi = wagi, `p-value` = pvalue_b, 'test trendu' = pvalue_c)
+
+kbl(tabela, booktabs = TRUE,
+    caption = "Wyniki testów jednorodności rozkładów czasów trwania dla różnych wag dla zmiennej `er`") %>%
+  kable_styling(latex_options = "hold_position")
+
+pairwise_tabela('er_cat')
+```
+
+Testy jednorodności rozkładów czasów przeżycia wykazały istnienie statystycznie istotnych różnic pomiędzy krzywymi przeżycia. Testy dla trendu wykazały, że krzywe są ułożone w logicznej kolejności, sugerującej, że mniejsza liczba receptorów przyczynia się do krótszego czasu życia. Porównania parami z zastosowaniem korekty Holma
+wykazały, że tylko krzywa dla przedziału [0, 8] różni się istotnie od pozostałych.
+
+
+<div style="
+  border: 2px solid #1E7F43;
+  background-color: #EAF7EF;
+  color: #1E7F43;
+  padding: 12px;
+  margin: 15px 0;
+">
+<strong>Wniosek:</strong> zmienna <code>er</code> różnicuje status pacjentek
+(wykazuje istotny statystycznie wpływ na zmienną <code>status</code>),
+w związku z czym <strong>stanowi istotny predyktor</strong>.
+</div>
+
+$$\\[0.25in]$$
+
+<strong>Wniosek:</strong> Po szczegółowej analizie każdej ze zmiennych stwierdzono, że zmienne <span style="color: #8B0000;"><code>meno</code></span> oraz <span style="color: #8B0000;"><code>age</code></span> nie stanowią iststonych predyktórów, a zmienne: <span style="color: #1E7F43;"><code>grade</code></span>, <span style="color: #1E7F43;"><code>hormon</code></span>, <span style="color: #1E7F43;"><code>size</code></span>, <span style="color: #1E7F43;"><code>nodes</code></span>, <span style="color: #1E7F43;"><code>pgr</code></span> i <span style="color: #1E7F43;"><code>er</code></span> zostaną użyte do zbudowania modelu.
+
+<br>
+
+# Model PH Coxa
+
+**Jednoczynnikowe modele PH Coxa**
+
+W pierwszym etapie analizy, zbudowano modele Coxa zawierające pojedyncze zmienne, których celem była analiza ich wpływu na prawdopodobieństwo zajścia zdarzenia (w tym przypadku zgonu lub nawrotu choroby). Do modeli wykorzystano zmienne wybrane w poprzedniej częsci, tj. zmienne jakościowe: <span style="color: #1E7F43;"><code>grade</code></span> i <span style="color: #1E7F43;"><code>hormon</code></span>, oraz zmienne ilościowe: <span style="color: #1E7F43;"><code>size</code></span>, <span style="color: #1E7F43;"><code>nodes</code></span>, <span style="color: #1E7F43;"><code>pgr</code></span> i <span style="color:#1E7F43;"><code>er</code></span>.
+
+```{r}
+cox_table <- function(vars, time, event, data) {
+  map_dfr(vars, function(v) {
+    f <- as.formula(paste0("Surv(", time, ", ", event, ") ~ ", v))
+    
+    fit <- coxph(f, data = data)
+    s   <- summary(fit)
+    
+    coef_tab <- as.data.frame(s$coefficients) %>%
+      rownames_to_column("level")
+    
+    coef_tab %>% mutate(variable = v,
+                        HR = exp(coef),
+                        concordance = s$concordance[1],
+                        p_global = s$logtest["pvalue"]) %>%
+      select(variable, level, coef, HR, `se(coef)`, z,
+             `Pr(>|z|)`, p_global, concordance)
+  })
+}
+
+vars <- c("grade", "hormon", "size", "nodes", "pgr", "er")
+
+tab <- cox_table(vars  = vars, time  = "rfstime", 
+                 event = "cens", data  = gbsg)
+
+tab %>%
+  mutate(across(where(is.numeric), round, 5),
+         `Pr(>|z|)` = ifelse(`Pr(>|z|)` < 0.001, "<0.001", sprintf("%.5f", `Pr(>|z|)`)),
+         p_global = ifelse(p_global < 0.001, "<0.001", sprintf("%.5f", p_global))) %>%
+  rename(Zmienna = variable, Poziom = level, Współczynnik = coef, `exp(wsp.)` = HR,
+         `Błąd std.` = `se(coef)`, `Statystyka z` = z, `p-value` = `Pr(>|z|)`,
+         `p (globalne)` = p_global, Konkordancja   = concordance) %>%
+  kable(caption = "Jednoczynnikowe modele Coxa")
+```
+
+Testy istotności globalnej (`logtest`) jak i testy Walda wskazują na istotny statystycznie związek wszystkich analizowanych zmiennych z intensywnością wystąpienia zdarzenia. Wartości konkordancji dla każdego z modeli, wskazują dobroć dopasowania jako niską/umiarkowaną, przy czym wskazują zmienne `nodes` i `pgr` jako najsilniejsze predyktory (wyższe wartości, około 0.64). 
+
+Analizując jedynie wpływ poszczególnych zmiennych na ryzyko wystąpienia zdarzenia, nie uwzględniając pozostałych czynników, możliwe jest wstępne określenie siły i kierunku ich wpływu. 
+Zmiana poziomiu zmiennej `grade` (stopień złośliwości guza), w znacznym stopniu podwyższa ryzyko wystąpienia zdarzenia. W porównaniu do pacjentek z guzem stopnia 1 (poziom referencyjny), instensywność wystąpienia zdarzenia dla pacjentek z guzem stopnia 2 jest około 2.4 razy większa, natomiast dla pacjentek z guzem stopnia 3 - około 3.2 razy większa.
+Ponadto, przejście terapii hormonalnej (zmienna `hormon`) obniża intensywność wystąpienia zdarzenia o około 31% w porównaniu do pacjentek, które takiej terapii nie przeszły. 
+Przy wzroście wartości zmiennych `size` (rozmiar guza) i `nodes` (zajęte węzły) o jedną jednostkę, intensywność wystąpienia zdarzenia wzrasta o około 1.5% oraz 6%. 
+Natomiast wzrost wartości zmiennych `pgr` (stężenie receptorów progesteronowych) i `er` (stężenie receptorów estrogenowych) o jedną jednostkę, wiąże się ze spadkiem intensywności wystąpienia zdarzenia o około 0.28% i 0.095%, odpowiednio. 
+
+<br>
+
+**Reszty martyngałowe**
+
+Przed przystępieniem do budowy modelu PH Coxa, przeanalizowane zostały reszty martyngałowe w celu sprawdzenia jak zmienne ilościowe powinny zostać wprowadzone do modelu.
+
+```{r fig.align='center', fig.cap='**Wykres 15:** Reszty martyngałowe dla zmiennych ilościowych'}
+reszty = resid(coxph(Surv(gbsg$rfstime, gbsg$cens) ~ 1), type = "martingale")
+par(mfrow = c(2,2))
+
+plot(gbsg$size, reszty, xlab="Size",ylab="Reszty martyngałowe")
+lines(lowess(gbsg$size, reszty))
+
+plot(gbsg$nodes, reszty, xlab="Nodes",ylab="Reszty martyngałowe")
+lines(lowess(gbsg$nodes, reszty))
+
+plot(gbsg$pgr, reszty, xlab="Pgr",ylab="Reszty martyngałowe")
+lines(lowess(gbsg$pgr, reszty))
+
+plot(gbsg$er, reszty, xlab="Er",ylab="Reszty martyngałowe")
+lines(lowess(gbsg$er, reszty))
+```
+
+Na wykresy reszt martyngałowych (dla modelu bez zmiennych objaśniających) naniesiono wygładzone funkcje regresji (LOESS). Dla zmiennych `size`, `pgr` i `er` funkcje mają kształt zbliżony do liniowego, co potwierdza liniowość relacji między zmienną objaśniającą a logarytmem hazardu. Wykres funkcji dla zmiennej `nodes` przypomina natomiast wykres funkcji pierwiastkowej (lub logarytmicznej) i sugeruje związek nieliniowy zmiennej z logarytmem hazardu. W takim wypadku konieczna może być transformacja zmiennej lub jej kategoryzacja.
+
+Ponieważ metoda reszt martyngałowych jest wrażliwa na korelacje między zmiennymi objaśniającymi, wykonano dodatkową analizę korelacji.
+
+```{r}
+cor <- cor(gbsg[, c("size", "nodes", "pgr", "er")])
+cor <- round(cor, 3)
+
+kable(cor, caption = "Macierz korelacji zmiennych ilościowych") %>%
+  kable_styling(full_width = F)
+```
+
+Niskie wartości korelacji pozwalają przyjąć, że zależności między zmiennymi a logarytmem hazardu zostały poprawnie określone.
+
+<br>
+
+**Budowa modelu PH Coxa**
+
+Pierwszy model Coxa zbudowano wykorzystując wszystkie zmienne w ich pierwotnej postaci, bez wprowadzania transformacji.
+
+```{r}
+Cox1 = coxph(Surv(rfstime, cens) ~ grade + hormon + size + nodes + pgr + er, data = gbsg)
+summary(Cox1)
+```
+
+Powyższy model wykazuje umiarkowaną dobroć dopasowania, ze współczynnikiem konkordancji równym 0.688. Testy globalne (Walda, ilorazu wiarygodności) wskazują na istotne statystycznie różnice między modelem a modelem zerowym, co sugeruje ogólną istotność modelu. Spośród zmiennych objaśniających, jedynie zmienna `er` zdaje się niestotna statystycznie, co sugeruje jej wyłączenie w kolejnych etapach budowy modelu.  Zmienna `size` wykazuje istotność jedynie na poziomie 0.1, natomiast pozostałe zmienne istotne są na poziomiach 0.01 i 0.001.
+
+Dla modelu sprawdzone zostały także dwa założenia: brak współliniowości między zmiennymi objaśniającymi oraz proporcjonalność hazardów w czasie. Współliniowość oceniona zostanie za pomocą wskaźnika VIF, natomiast proporcjonalność hazardu przy użyciu testu `cox.zph`, którego hipoteza zerowa zakłada stałość logarytmu hazardu w czasie.
+
+```{r}
+# zdefiniowanie sposobu wyświetlania wsk. VIF i testu proporcjonalności hazardu
+tabela_vif <- function(model){
+  vif_tab_df <- as.data.frame(vif(model)) %>%
+    rownames_to_column("Zmienna") %>%
+    rename(
+      GVIF = 2,
+      Df = 3,
+      `GVIF^(1/(2*Df))` = 4)
+  
+  vif_tab_df <- vif_tab_df %>% mutate(across(where(is.numeric), round, 3))
+  vif_tab_df %>%
+    kable(caption = "Wskaźnik VIF") %>%
+    kable_styling(full_width = F)
+}
+
+tabela_hazard <- function(model){
+  zph_df <- as.data.frame(cox.zph(model)$table) %>%
+    rownames_to_column("Zmienna") %>%
+    mutate(
+      chisq = round(chisq, 3),
+      df = round(df, 0),
+      p = ifelse(p < 0.001, "<0.001", sprintf("%.3f", p))) %>%
+    rename(`Chi-kwadrat` = chisq, `Df` = df, `p-value` = p)
+  
+  zph_df %>%
+    kable(caption = "Test proporcjonalności hazardu") %>%
+    kable_styling(full_width = F)
+}
+
+tabela_vif(Cox1)
+tabela_hazard(Cox1)
+```
+
+Wartości testu VIF dla każdej ze zmiennych zbliżone są do 1, co pozwala stwierdzić, że żadne zmienne nie są ze sobą współliniowe. 
+
+Hipoteza zerowa w teście `cox.zph` zakłada, że założenie proporcjonalności dla zmiennej jest spełnione, czyli efekt nie zmienia się w czasie. Wartości p dla zmiennych `grade`, `pgr` i `er` w teście `cox.zph` były niższe niż przyjęty poziom istotności $\alpha = 0.05$, co pozwala na odrzucenie hipotezy zerowej i przyjęcie hipotezy alternatywnej, mówiącej o niespełnieniu założenia proporcjonalności hazardu.
+
+Z uwagi na nieistotność statystyczną zmiennej `er`, jak i niespełnienie założenia proporcjonalności hazardu, zmienna ta nie będzie uwzględniana w kolejnych modelach. Pozostawienie pozostałych zmiennych sugeruje natomiast algorytm selekcji wstecznej, określający model z pięcioma pozostałymi zmiennymi jako najlepiej dopasowany. 
+
+Niespełenienie założenia o proporcjonalności hazardu przez zmienne `grade` i `pgr` oraz relacja nieliniowa zmiennej `nodes` z logarytmem hazardu natomiast, sugerują ich transformację, kategoryzację lub niewykorzystanie tych zmiennych przy dalszej budowie modelu. W pierwszej kolejności postanowiono jednak o niewykorzystaniu zmiennej `er` i kategoryzacji zmiennej `nodes` zgodnie z podziałem określonym przy szczegółowej analizie tej zmiennej.
+
+```{r}
+Cox2 = coxph(Surv(rfstime, cens) ~ grade + hormon + size + nodes_cat + pgr, data = gbsg)
+summary(Cox2)
+```
+
+Po usunięciu zmiennej `er` i kategoryzacji zmiennej `nodes` współczynnik konkordancji dla modelu wzrósł do 0.691 (dla poprzedniego modelu - 0.688). Ponadto, wyniki testów globalnych nadal wskazują na istotność modelu oraz na istotne różnice w porównaniu z modelem zerowym. Analiza poszczególnych zmiennych wykazała, że zmienna `size` nie jest istotna statystycznie (p-wartość statystyki $z$). 
+
+Dla modelu sprawdzono także dwa założenia opisane przy poprzednim modelu: brak współliniowości między zmiennymi objaśniającymi oraz proporcjonalność hazardu. 
+
+```{r}
+tabela_vif(Cox2)
+tabela_hazard(Cox2)
+```
+
+Wartości testu VIF dla wszystkich zmiennych bliskie 1 wskazują na brak współliniowości.
+
+W przypadku testu `cox.zph`, p-wartości statystyki $\chi ^2$ dla zmiennych `grade` i `pgr` nadal pozawalają odrzucić hipotezę zerową o spełnieniu założenia proporcjonalności i przyjąć hipotezę alternatywną. 
+
+Z uwagi na zaobserwowany wcześniej silny wpływ zmiennej `grade` na intensywność wystąpienia zdarzenia oraz niespełnienie założenia proporcjonalności, zdecydowano o stratyfikacji zmiennej. Pozwala to na kontrolę jej wpływu bez konieczności estymacji współczynnika dla tej zmiennej.
+
+Zmienne `pgr` (niespełenienie założenia o proporcjonalności) i `size` (brak istotności w modelu) pozostawiono w modelu na obecnym etapie analizy.
+
+```{r}
+Cox3 = coxph(Surv(rfstime, cens) ~ strata(grade) + hormon + size + nodes_cat + pgr, data = gbsg)
+summary(Cox3)
+```
+
+Po stratyfikacji zmiennej `grade` współczynnik konkordancji dla modelu spadł do 0.67. Testy globalne wskazują jednak nadal na statystyczną istotność modelu. Podobnie jak dla modelu poprzedniego, zmienna `size` nie wykazuje istotności statystycznej (p-wartość dla statystyki $z$ > 0.05).
+
+Dla modelu ponownie sprawdzono założenie o proporcjonalności hazardów.
+
+```{r}
+tabela_hazard(Cox3)
+```
+
+W przypadku tego modelu, dla żadnej ze zmiennych, p-wartość statystyki $\chi^2$ nie jest niższa niż przyjęty poziom istotności $\alpha=0.05$, co nie pozwala na odrzucenie hipotezy zerowej i stwierdzenie, że założenie o proporcjonalności hazardów jest spełnione.
+
+Założenia zarówno o braku współliniowości oraz proporcjonalności hazardów są zatem spełnione. W obecnym modelu zmienna `size` nie jest istotna statystycznie, co umożliwiałoby jej usunięcie. Na razie jednak zdecydowano o pozostawieniu zmiennej w modelu, a kolejnym krokiem będzie analiza obserwacji odstających.
+
+Identyfikację pojedynczych jednostek nietypowych rozpoczęto od wykresu reszt odchyleń.  
+
+```{r fig.align='center', fig.cap='**Wykres 16:** Reszty odchyleń w modelu `Cox3`'}
+reszty = resid(Cox3, type = "deviance")
+lp <- predict(Cox3, type="lp")
+
+plot(lp, reszty, xlab="Predyktor liniowy", ylab="Reszty odchyleń")
+
+abline(h=3, lty = 3)
+abline(h=-3, lty = 3)
+```
+
+Z uwagi na zbieżność rozkładu odchyleń do rozkładu normalnego standaryzowanego, wartości uznawane za nietypowe znajdują się w odległości większej niż 3 odchylenia standardowe. Dla tego modelu Coxa, na podstawie wykresu reszt odchyleń, zidentyfikowano jedynie jedną wartość odstającą.
+
+```{r}
+gbsg$deviance = reszty
+c1 = which(gbsg$deviance>3)
+```
+
+Kolejne wartości nietypowe identyfikowano na podstawie wykresów przyrostu oceny parametru (reszty df-beta), które pokazują wpływ pojedynczych obserwacji na estymowane współczynniki.
+```{r fig.align='center', fig.cap='**Wykres 17:** Przyrosty oceny parametrów w modelu `Cox3`', fig.height=10, fig.width=8}
+dfb = residuals(Cox3, type = "dfbeta")
+n = dim(dfb)[1]
+obs.nr = c(1:n)
+
+wykresy3 <- vector("list", 5)
+zmienne <- c("hormon1", "size", "nodes_cat(2,5]", "nodes_cat(5,51]", "pgr")
+
+for (j in 1:5) {
+  wykresy3[[j]] <- ggplot(data.frame(obs.nr, y = dfb[, j]),
+                          aes(x = obs.nr, y = y)) +
+    geom_point(shape = 1) +
+    labs(x = "Numer jednostki",
+         y = NULL,
+        title = zmienne[j]) +
+    theme_minimal() +
+    theme(plot.title = element_text(hjust = 0.5))}
+
+grid.arrange(grobs = wykresy3, ncol = 2, nrow = 3)
+```
+
+Na podstawie powyższych wykresów zidentyfikowano kilka wartości nietypowych, znacznie oddalonych od pozostałych. Dla wykresu pierwszego (`hormon1`) wartości oddalone od 0 o 0.015 uznane zostały za nietypowe. Dla wykresu drugiego (`size`) usunięte zostały wartości oddalone od 0 o 0.001. Dla wykresów 3 (`nodes_cat(2,5]`) i 4 (`nodes_cat(5,51]`) wartości nietypowe zidentyfikowano jako mniejsze niż -0.02. Dla wykresu 5 (`pgr`) zidentyfikowano jedynie jedną wartość nietypową, wyższą niż 0.0002.
+
+```{r}
+a1 = which(abs(dfb[,1]) > 0.015)
+a2 = which(abs(dfb[,2]) > 0.001)
+a3 = which(abs(dfb[,3]) > 0.02)
+a4 = which(abs(dfb[,4]) > 0.02)
+a5 = which(abs(dfb[,5]) > (0.0002))
+c = sort(unique(c(a1, a2, a3, a4, a5, c1)))
+df_red = gbsg[-c,]
+```
+
+Identyfikacja wartości nietypowych według wykresów reszt odchyleń i przyrostu oceny parametrów, pozwoliła na redukcję zbioru o 7 jednostek. Na takim zbiorze wykonano ponownie model Coxa ze zmiennymi: `hormon`, `size`, `pgr`, `nodes` (jakościowa) i `grade` (stratyfikowana).
+
+```{r}
+Cox4 = coxph(Surv(rfstime, cens) ~ strata(grade) + hormon + size + nodes_cat + pgr, data = df_red)
+summary(Cox4)
+```
+
+W wyniku redukcji zbioru o obserwacje nietypowe, współczynnik konkordancji minimalnie wzrósł i obecnie równy jest 0.674. Testy globalne (Walda, ilorazu wiarygodności) nadal wskazują statystyczną istotność modelu. Analiza poszczególnych zmiennych wykazała, że wszystkie są statystycznie istotne, a zmienna `size` w tym zbiorze, w porównaniu z poprzednim modelem, stała się również istotna.
+
+Dla modelu sprawdzono ponownie założenia dotyczące braku współliniowości i proporcjonalności hazardów.
+
+```{r}
+tabela_vif(Cox4)
+tabela_hazard(Cox4)
+```
+
+Wartości testu VIF dla zmiennych, jak i p-wartości statystyki $\chi^2$ pozwalają określić, że obydwa założenia zostały spełnione.
+
+Z uwagi na brak istotności statystycznej zmiennej `size` w poprzednich modelach oraz kierując się zasadą "oszczędności" („im mniej zmiennych objaśniających, tym lepiej”) zdecydowano o zbudowaniu modelu bez uwzględniania tej zmiennej.
+
+```{r}
+Cox5 = coxph(Surv(rfstime, cens) ~ strata(grade) + hormon + nodes_cat + pgr, data = df_red)
+summary(Cox5)
+```
+
+Model ten pozostaje istotny statystycznie w porównaniu z modelem zerowym, a analiza poszczególnych zmiennych wykazała, że wszystkie również są statystycznie istotne. Po usunięciu zmiennej `size` współczynnik konkordancji spadł jedynie o 0.003 do 0.671.
+
+```{r}
+tabela_vif(Cox5)
+tabela_hazard(Cox5)
+```
+
+Założenia o braku współliniowości i proporcjonalności hazardów również zostały spełnione.
+
+Aby określić, który model wykazuje najlepszą dobroć dopasowania, modele porównano na podstawie kryteriów informacyjnych AIC i BIC oraz współczynnika konkordancji.
+
+```{r}
+tab <- tibble(
+  Model = c("Model (5 zm.)", "Model (4 zm.)"),
+  AIC = c(AIC(Cox4), AIC(Cox5)),
+  BIC = c(BIC(Cox4), BIC(Cox5)),
+  Konkordancja = c(summary(Cox4)$concordance[1],
+                   summary(Cox5)$concordance[1])
+)
+
+tab %>%
+  mutate(across(where(is.numeric), round, 4)) %>%
+  kable() %>%
+  kable_styling(full_width = FALSE)
+```
+
+Wartości AIC oraz BIC dla obydwu modeli są bardzo zbliżone, przy czym kryterium AIC wskazuje model z pięcioma zmiennymi jako lepiej dopasowany, natomiast kryterium BIC - model z 4 zmiennymi, ze względu na mniejszą liczbę zmiennych. Współczynnik konkordancji, informujący o zdolności modelu do prawidłowego porządkowania obserwacji pod względem ryzyka wystąpienia zdarzenia, jest natomiast minimalnie niższy dla modelu z czterema zmiennymi, jednak w obydwu przypadkach znajduje się w okolicy 0.67. Na podstawie powyższych wyników oraz niskiego poziomu istotności zmiennej `size` w poprzednich modelach, ostatecznym modelem został model zawierający 4 zmienne: <span style="color: #1E7F43;"><code>hormon</code></span>, <span style="color: #1E7F43;"><code>nodes</code></span>, <span style="color: #1E7F43;"><code>pgr</code></span> i stratyfikowaną zmienną <span style="color: #1E7F43;"><code>grade</code></span>.
+
+<br>
+
+# Interpretacja współczynników
+
+W końcowym modelu Coxa uwzględniono dwie zmienne jakościowe: `hormon` (przejście terapii hormonalnej) i `nodes` (liczba zajętych węzłów chłonnych przez nowotwór), jedną zmienną ilościową `pgr` (stężenie receptorów progesteronowych w guzie) oraz jedną zmienną stratyfikowaną `grade` (stopień złośliwości guza). W ostatnim etapie przeprowadzono interpretację estymowanych współczynników, aby ocenić wpływ poszczególnych zmiennych na intensywność wystąpienia zdarzenia.
+
+Z uwagi na stratyfikację zmiennej `grade`, model nie estymował dla niej współczynnika, tworząc jedynie osobną funkcję hazardu bazowego dla każdego poziomu tej zmiennej. Oznacza to, że wszystkie poniższe interpretacje odnoszą się do porównań w obrębie tej samej kategorii stopnia zaawansowania nowotworu (złośliwości guza).
+
+U pacjentek otrzymujących terapię hormonalną (zmienna `hormon`), intensywność wystąpienia zdarzenia była o około 32% niższa w porównaniu do pacjentek, które takiej terapii nie przeszły, przy założeniu, że pozostałe zmienne pozostają na takim samym poziomie.
+
+Pacjentki, u których od 3 do 5 węzłów chłonnych było zajętych przez nowotwór, miały o 65% wyższą intensywność wystąpienia zdarzenia w porównaniu do pacjentek, u których jedynie 1 lub 2 węzły chłonne zajęte były przez chorobę (c.t.). W przypadku pacjentek, u których więcej niż 5 węzłów chłonnych zajętych było przez chorobę, intensywność wystąpienia zdarzenia była natomiast trzykrotnie większa (c.t.).
+
+Wzrost stężenia receptorów progesteronowych w guzie o jedną jednostkę (1 fmol/l) wiązał się ze spadkiem intensywności wystąpienia zdarzenia o około 0.24%, przy pozostałych zmiennych na tym samym poziomie. 
+
+<br>
+
+\newpage
+# Bibliografia
